@@ -126,7 +126,11 @@
     </nav>
 <script>
 // i18n (embedded by the server): window.__I18N = {pt:{...}, en:{...}, lang:'pt'|'en'}.
-window.__I18N = {{ i18n_json | safe }};
+// tojson HTML-escapes <, >, & and quotes, so a translation containing
+// "</script>" can never break out of this script block.
+window.__I18N = {{ i18n | tojson }};
+window.__PROVIDERS = {{ provider_ids | tojson }};
+window.__PROVIDER_SUBS = {{ provider_subs | tojson }};
 window.__LANG = window.__I18N.lang;
 function t(k){
   const dict = (window.__I18N && window.__I18N[window.__LANG]) || {};

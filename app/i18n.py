@@ -215,11 +215,16 @@ LANGS = {
         "api_auth_url_fail": "Não foi possível obter URL de autorização",
         "api_auth_no_token": "authorize terminou sem um token",
         "api_run_now": "Execução enfileirada para {provider}",
+        "api_run_not_connected": "Não é possível executar {provider}: conecte a nuvem primeiro.",
         "api_cancelled": "Cancelado",
         "bisync_first_run_note": "(1ª exec/ após queda: --resync)",
         "healthz_rclone_missing": "binário rclone não encontrado",
         "healthz_failures": "{provider} tem 3+ falhas consecutivas",
         "api_invalid_provider": "Provedor desconhecido: {provider}. Permitidos: {allowed}.",
+        "api_invalid_json": "Corpo da requisição inválido: envie um objeto JSON.",
+        "js_saving": "Salvando…",
+        "js_saved": "✓ Salvo",
+        "js_error": "Erro",
     },
     "en": {
         # ---- navigation (base.html) ----
@@ -422,11 +427,16 @@ LANGS = {
         "api_auth_url_fail": "Could not get auth URL",
         "api_auth_no_token": "authorize ended without a token",
         "api_run_now": "Run enqueued for {provider}",
+        "api_run_not_connected": "Cannot run {provider}: connect the cloud first.",
         "api_cancelled": "Cancelled",
         "bisync_first_run_note": "(1st run / after interruption: --resync)",
         "healthz_rclone_missing": "rclone binary not found",
         "healthz_failures": "{provider} has 3+ consecutive failures",
         "api_invalid_provider": "Unknown provider: {provider}. Allowed: {allowed}.",
+        "api_invalid_json": "Invalid request body: send a JSON object.",
+        "js_saving": "Saving…",
+        "js_saved": "✓ Saved",
+        "js_error": "Error",
     },
 }
 
