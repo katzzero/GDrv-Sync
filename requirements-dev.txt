@@ -1,0 +1,6 @@
+# Development / CI dependencies (tests, lint). Runtime deps come from
+# requirements.txt so local and CI environments match the image.
+-r requirements.txt
+pytest==9.2.0
+httpx==0.29.0
+ruff==0.17.8

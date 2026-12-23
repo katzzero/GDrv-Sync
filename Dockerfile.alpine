@@ -28,15 +28,16 @@ RUN set -eux; \
     rm -rf /tmp/rclone* /var/cache/apk/* && \
     env -u RCLONE_VERSION /usr/local/bin/rclone version
 
-RUN pip install --no-cache-dir fastapi uvicorn jinja2
-
 WORKDIR /app
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
+
 COPY app/ /app/app/
 
-RUN mkdir -p /data/logs /data/rclone-state && touch /data/.gitkeep && \
+RUN mkdir -p /data/logs /data/rclone-state /sync && touch /data/.gitkeep && \
     adduser -D -u 1000 gdrv-sync && \
-    chown -R gdrv-sync:gdrv-sync /data /app && \
-    chmod 755 /data
+    chown -R gdrv-sync:gdrv-sync /data /sync /app && \
+    chmod 755 /data /sync
 USER gdrv-sync
 
 EXPOSE 8080

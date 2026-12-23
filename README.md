@@ -51,9 +51,11 @@ export LOCAL_SYNC_DIR=./local
 ## Non-root container
 
 The image runs as a non-root user (`uid 1000`, user `gdrv-sync`) and writes to
-`/data`.  When bind-mounting `./data`, ensure the host directory allows writes
-by uid 1000 (Colima/Docker Desktop typically pass the host uid through).  If
-`/data` is not writable, the app fails fast on startup (see `ensure_dirs`).
+`/data` and `/sync`.  When bind-mounting `./data` and `./local`, ensure the host
+directories allow writes by uid 1000 (Colima/Docker Desktop typically pass the
+host uid through; named volumes inherit the image's ownership instead).  If
+`/data` or `/sync` is not writable, the app fails fast on startup (see
+`ensure_dirs`).
 
 ## First Setup
 
@@ -151,7 +153,7 @@ docker run -p 5522:5522 -p 5533:5533 rclone/rclone:latest gui --addr 0.0.0.0:552
 - `POST /api/use-dedicated` - Create & adopt the sandbox folder `<provider>:GDrv-Folder` (only when remote is root/empty and task disabled; warns if the folder already had content)
 - `POST /api/preview` - Dry-run preview of the exact effective command (+ `--dry-run`), read-only, never mutates
 - `POST /api/connect/start` - Start OAuth flow (returns `auth_url`)
-- `GET /api/connect/status?provider=` - OAuth connection status
+- `GET|POST /api/connect/status?provider=` - OAuth connection status (POST is an alias; the GET has completion side effects)
 - `POST /api/connect/cancel` - Cancel an in-flight authorize
 - `POST /api/connect/complete` - Server-side completion: persist captured token to rclone.conf
 - `POST /api/run-now` - Enqueue a priority sync run
@@ -200,6 +202,22 @@ Returns `503` when the rclone binary is missing/invalid **or** any provider with
 - No auth on the UI; the container is intended for localhost/private use.
 - Box, OneDrive Business/SharePoint, watch, filters, and multi-task-per-provider
   are out of scope (v1).
+
+## Development
+
+Runtime dependencies are pinned in `requirements.txt` (used by both Dockerfiles);
+dev/CI tools live in `requirements-dev.txt`:
+
+```bash
+python -m venv .venv && . .venv/bin/activate
+pip install -r requirements-dev.txt
+
+ruff check app scripts tests     # lint
+python scripts/check_i18n.py     # pt/en key parity
+pytest                          # unit + API smoke tests
+```
+
+CI (`.github/workflows/ci.yml`) runs the same three checks on every push/PR.
 
 ## License
 

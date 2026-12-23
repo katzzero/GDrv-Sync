@@ -43,24 +43,27 @@ RUN set -eux; \
     # (auto-exported as ENV) so rclone does not misread RCLONE_VERSION as a flag.
     && env -u RCLONE_VERSION /usr/local/bin/rclone version
 
-# Install Python dependencies (no extra deps beyond fastapi/uvicorn/jinja2).
-RUN pip install --no-cache-dir fastapi uvicorn jinja2
-
+# Install Python dependencies (pinned in requirements.txt).
 WORKDIR /app
+COPY requirements.txt /app/requirements.txt
+RUN pip install --no-cache-dir -r /app/requirements.txt
+
 COPY app/ /app/app/
 
-# /data and /sync are volumes/bind mounts — do NOT create /sync/<Provider>
-# here (a build-time mkdir is pointless: the compose volume mounts over it).
-# Directories are created at runtime by the app (ensure_dirs / scheduler).
-RUN mkdir -p /data/logs /data/rclone-state && touch /data/.gitkeep
+# /data and /sync are volumes/bind mounts. Create BOTH mountpoints here and
+# chown them: a named volume inherits this ownership on first use. With a bind
+# mount the HOST directory permissions rule instead (uid 1000 must be able to
+# write). Do NOT create /sync/<Provider> here: the compose volume mounts over it.
+RUN mkdir -p /data/logs /data/rclone-state /sync && touch /data/.gitkeep
 
 # Run as a non-root user (H3).  uid 1000 so bind-mounted ./data and ./local are
 # typically writable by the host user on Linux/macOS (Colima/Docker Desktop pass
-# through the host uid).  NOTE: host ./data must allow uid 1000 writes; the app
-# will fail fast (ensure_dirs raises) if it cannot create /data subdirectories.
+# through the host uid).  NOTE: host ./data and ./local must allow uid 1000
+# writes; the app will fail fast (ensure_dirs raises) if it cannot create
+# subdirectories.
 RUN useradd -m -u 1000 -s /bin/sh gdrv-sync && \
-    chown -R gdrv-sync:gdrv-sync /data /app && \
-    chmod 755 /data
+    chown -R gdrv-sync:gdrv-sync /data /sync /app && \
+    chmod 755 /data /sync
 USER gdrv-sync
 
 EXPOSE 8080
