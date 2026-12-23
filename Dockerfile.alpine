@@ -1,7 +1,7 @@
 # Alpine variant — minimal footprint.
 # Validated by the supervisor: all Python deps are pure-python (fastapi/uvicorn/
 # jinja2) and rclone is a static Go binary, so musl works fine.
-FROM python:3.12-alpine
+FROM python:3.15-alpine
 
 ARG RCLONE_VERSION=1.75.2
 

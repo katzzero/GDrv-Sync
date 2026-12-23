@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.13-slim
 
 # ---------------------------------------------------------------------------
 # rclone install: pinned v1.75.2, checksum-verified, arch-matched to the build
