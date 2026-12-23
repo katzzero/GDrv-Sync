@@ -21,7 +21,7 @@
             <a href="?provider={{ provider }}">{{ t('browse_root').replace('{provider}', provider) }}</a>
             {% set parts = path.split('/') %}
             {% for i in range(parts|length) %}
-            / <a href="?provider={{ provider }}&path={{ parts[:loop.index]|join('/') }}">{{ parts[loop.index0] }}</a>
+            / <a href="?provider={{ provider }}&path={{ parts[:loop.index]|join('/')|urlencode }}">{{ parts[loop.index0] }}</a>
             {% endfor %}
             {% else %}
             <span>{{ t('browse_root_provider').replace('{provider}', provider) }}</span>

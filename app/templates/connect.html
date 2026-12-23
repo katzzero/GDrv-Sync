@@ -12,9 +12,8 @@
                     <span class="badge {% if state[provider].connected %}ok{% else %}off{% endif %}"
                           id="badge-{{ provider }}">{{ t('badge_connected_short') if state[provider].connected else t('badge_disconnected_short') }}</span>
                     <button class="btn{% if state[provider].connected %} ghost{% endif %}" id="btn-{{ provider }}"
-                            onclick="startConnect('{{ provider }}', this)"
-                            {% if state[provider].connected %}disabled{% endif %}>
-                        {{ t('btn_connected') if state[provider].connected else t('btn_connect') }}
+                            onclick="startConnect('{{ provider }}', this)">
+                        {{ t('btn_reconnect') if state[provider].connected else t('btn_connect') }}
                     </button>
                 </div>
                 <!-- Advanced box: now for ALL THREE providers (was dropbox-only). -->
@@ -72,7 +71,7 @@
 </section>
 <script>
 // i18n already embedded by base.html (window.__I18N, window.__LANG, t()).
-const PROVIDERS = ['gdrive', 'dropbox', 'onedrive'];
+const PROVIDERS = window.__PROVIDERS;
 let activeSessions = {}; // provider -> {phase:'idle'|'url'|'done'|'error'}
 let pollTimers = {};     // provider -> interval id
 let pollStart = {};      // provider -> start timestamp (ms)
@@ -90,7 +89,7 @@ async function startConnect(p, btn){
   lis.forEach(li=>li.className='');
 
   const cidIn = _cidInput(p);
-  const csecIn = _csecIn(p);
+  const csecIn = _csecInput(p);
   const body = {provider: p};
   if(cidIn && cidIn.value.trim()!=='') body.client_id = cidIn.value.trim();
   if(csecIn && csecIn.value.trim()!=='') body.client_secret = csecIn.value.trim();
@@ -131,7 +130,7 @@ async function startConnect(p, btn){
     } else {
       activeSessions[p] = {phase:'error'};
       btn.disabled = false; btn.textContent = t('btn_connect');
-      alert(j.error || t('js_cannot_start_auth'));
+      alert(j.detail || j.error || t('js_cannot_start_auth'));
     }
   }catch(e){
     btn.disabled = false; btn.textContent = t('btn_connect');
@@ -188,7 +187,7 @@ async function pollConnect(){
         okDiv.style.display='block';
         document.getElementById('steps-'+p).querySelectorAll('li').forEach(li=>li.className='done');
         // After successful connect, clear the secret input from the DOM (never linger).
-        const csecIn = _csecIn(p);
+        const csecIn = _csecInput(p);
         if(csecIn) csecIn.value = '';
       } else if(j.status === 'error'){
         stopPolling(p);
@@ -198,8 +197,10 @@ async function pollConnect(){
         const stdout = j.stdout ? '\n---\n'+j.stdout : '';
         alert(p+': '+detail+stdout);
       } else {
-        // waiting
-        badge.className='badge off'; badge.textContent=t('badge_disconnected_short');
+        // waiting: the old token may still be valid during a re-auth, so
+        // reflect the real connection state instead of forcing "off".
+        badge.className = j.connected ? 'badge ok' : 'badge off';
+        badge.textContent = j.connected ? t('badge_connected_short') : t('badge_disconnected_short');
         if(btn && !btn.disabled && btn.textContent!==t('js_connecting')){ btn.textContent=t('btn_connect'); btn.className='btn'; }
       }
     }catch(e){}

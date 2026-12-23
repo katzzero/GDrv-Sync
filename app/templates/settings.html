@@ -12,9 +12,9 @@
 </section>
 
 <script>
-const PROVIDERS = ['gdrive', 'dropbox', 'onedrive'];
-const LABELS = {gdrive:t('prov_gdrive'), dropbox:t('prov_dropbox'), onedrive:t('prov_onedrive')};
-const SUBS = {gdrive:'Gdrive', dropbox:'Dropbox', onedrive:'Onedrive'};
+const PROVIDERS = window.__PROVIDERS;
+const LABELS = Object.fromEntries(PROVIDERS.map(p => [p, t('prov_' + p)]));
+const SUBS = window.__PROVIDER_SUBS;
 const DEDICATED = 'GDrv-Folder';
 let state = {}; // provider -> {connected, enabled, direction, interval, remote, local_sub, mirror}
 let active = 'gdrive';
@@ -48,6 +48,16 @@ async function load(){
     // default mirror false (never delete anything by default)
     if(state[p].mirror === undefined) state[p].mirror = false;
   });
+  // Consume the browse fallback (?select_provider=&select_remote=) used when
+  // the popup could not reach its opener. Clean the URL so a refresh doesn't
+  // reapply a stale selection.
+  const qp = new URLSearchParams(location.search);
+  const selP = qp.get('select_provider'), selR = qp.get('select_remote');
+  if(selP && selR && state[selP]){
+    active = selP;
+    state[selP].remote = selR;
+    history.replaceState(null, '', location.pathname);
+  }
   renderTabs(); renderPane();
 }
 
@@ -157,7 +167,7 @@ function renderPane(){
         <label class="toggle"><input type="checkbox" id="enabled-${p}" ${s.enabled?'checked':''} ${!canEnable?'disabled':''}><span></span></label>
         ${!canEnable?'<div style="color:var(--warn);font-size:11px;margin-top:4px">'+t('connect_first')+'</div>':''}
       </div>
-      <button class="btn" onclick="saveSettings('${p}')" style="margin-left:20px">${t('btn_save')}</button>
+      <button class="btn" onclick="saveSettings('${p}', this)" style="margin-left:20px">${t('btn_save')}</button>
       <button class="btn ghost" onclick="previewCmd('${p}')" style="margin-left:8px">${t('btn_preview')}</button>
     </div>
     <div class="warnbox show" id="warn-${p}" style="${canEnable||!s.enabled?'display:none':'display:block'}">
@@ -171,7 +181,7 @@ function renderPane(){
         <span id="preview-count-${p}" style="font-size:12px;color:var(--muted)"></span>
       </div>
       <div id="preview-deletions-note-${p}" style="color:var(--err);font-size:11.5px;margin-bottom:6px;display:none">
-        ${t('preview_deletions_note').replace('{n}', '<span id="preview-del-num-${p}"></span>')}
+        ${t('preview_deletions_note').replace('{n}', '<span id="preview-del-num-' + p + '"></span>')}
       </div>
       <pre style="background:#0b0f18;border:1px solid var(--line);border-radius:8px;padding:10px;font-size:11px;line-height:1.5;overflow-x:auto;color:#9fb0d0;max-height:260px" id="preview-lines-${p}"></pre>
     </div>
@@ -199,7 +209,7 @@ function toggleMirrorConfirm(p){
   // nothing to do server-side; confirmation is sent with saveSettings
 }
 
-async function saveSettings(p){
+async function saveSettings(p, el){
   const mirrorCb = document.getElementById('mirror-'+p);
   const confirmCb = document.getElementById('mirror-confirm-'+p);
   const mirror = mirrorCb ? mirrorCb.checked : false;
@@ -208,9 +218,9 @@ async function saveSettings(p){
     alert(t('alert_mirror_confirm'));
     return;
   }
-  const btn = event && event.target ? event.target : null;
+  const btn = el || null;
   const orig = btn ? btn.textContent : '';
-  if(btn) btn.textContent='Salvando…';
+  if(btn) btn.textContent=t('js_saving');
   const enabled = document.getElementById('enabled-'+p).checked;
   if(enabled && !state[p].connected){
     alert(t('alert_connect_first').replace('{label}', LABELS[p]));
@@ -233,7 +243,7 @@ async function saveSettings(p){
     const r = await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(cfg),signal:ctrl.signal});
     clearTimeout(to);
     const j = await r.json();
-    if(btn) btn.textContent = j.ok ? '✓ Salvo' : 'Erro';
+    if(btn) btn.textContent = j.ok ? t('js_saved') : t('js_error');
     if(j.ok){
       state[p].enabled = cfg.enabled;
       state[p].direction = cfg.direction;
@@ -244,7 +254,7 @@ async function saveSettings(p){
       renderPane();
       setTimeout(()=>{if(btn) btn.textContent=orig;}, 900);
     } else {
-      alert(j.error||j.detail||t('alert_save_fail'));
+      alert(j.detail||j.error||t('alert_save_fail'));
       if(btn) btn.textContent=orig;
     }
   }catch(e){
@@ -290,6 +300,7 @@ async function previewCmd(p){
       direction: state[p].direction,
       // read LIVE DOM (manually typed / popup-selected remote), not stale state
       remote: (document.getElementById('remote-'+p)||{}).value || '',
+      local_sub: (document.getElementById('localsub-'+p)||{}).value || '',
       mirror: !!(( document.getElementById('mirror-'+p)||{}).checked),
     })});
     const j = await r.json();
@@ -298,7 +309,7 @@ async function previewCmd(p){
         ? t('preview_blocked_root')
         : (j.error === 'mirror_not_allowed_for_bisync'
             ? t('preview_blocked_bisync')
-            : t('preview_unavailable').replace('{error}', j.error||r.status));
+            : (j.detail || t('preview_unavailable').replace('{error}', j.error||r.status)));
       linesEl.textContent = msg; countEl.textContent=''; delNote.style.display='none';
       return;
     }
@@ -321,6 +332,9 @@ let browseWin = null;
 function openBrowse(p){
   const url = `/browse?provider=${encodeURIComponent(p)}`;
   browseWin = window.open(url, 'gdrv-sync-browse', 'width=700,height=520');
+  // Popup blocked: degrade to same-tab navigation (browse falls back to the
+  // query-param handoff when it has no opener).
+  if(!browseWin){ window.location = url; }
 }
 // Listen for selection from the browse popup. Keep remote exactly as sent ("gdrive:" for root).
 window.addEventListener('message', ev=>{
