@@ -16,7 +16,6 @@ the duration of a sync (up to 3600s).
 
 import json
 import logging
-import os
 import threading
 import time
 from collections import deque
@@ -25,13 +24,13 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from .rclone_ops import (
-    sync, copy, bisync, check_connected, ensure_dirs,
-    RCLONE_CONF, LOGS_DIR, SYNC_DIR, RCLONE_STATE_DIR, DATA_DIR,
-    bisync_first_run, section_present, invalidate_section_cache, utc_ts,
+    sync, copy, bisync, ensure_dirs,
+    LOGS_DIR, SYNC_DIR, RCLONE_STATE_DIR, DATA_DIR,
+    bisync_first_run, section_present, backup_dir_for,
 )
-from .providers import PROVIDERS, MAX_LOG_ENTRIES
+from .providers import PROVIDERS, MAX_LOG_ENTRIES, DEFAULT_INTERVAL_MIN
 
-SETTINGS_PATH = Path(os.environ.get("DATA_DIR", "/data")) / "settings.json"
+SETTINGS_PATH = DATA_DIR / "settings.json"
 log = logging.getLogger("gdrv-sync")
 
 
@@ -94,9 +93,14 @@ class SyncScheduler:
         self.stop_event = threading.Event()
         self.state: Dict[str, ProviderState] = {}
         self.settings: Dict[str, Any] = {}
-        self.settings_mtime: float = 0.0
+        # -1.0 (not 0.0) so the first reload always happens, even when the
+        # settings file does not exist yet.
+        self.settings_mtime: float = -1.0
         self.run_now_queue: deque = deque()
         self._init_state()
+        # Load settings once here: /api/settings and /healthz must never see a
+        # transient {} while waiting for the scheduler thread's first tick.
+        self._reload_settings_if_changed()
 
     def _init_state(self):
         for provider in PROVIDERS:
@@ -161,10 +165,13 @@ class SyncScheduler:
 
     def get_state(self) -> Dict[str, Any]:
         settings = self.get_settings()
+        # section_present does file I/O (cached): compute it OUTSIDE the lock so
+        # /healthz and page renders never serialize behind it.
+        connected = {p: section_present(p) for p in PROVIDERS}
         with self.lock:
             return {
                 p: self.state[p].to_dict(
-                    connected=section_present(p),
+                    connected=connected[p],
                     enabled=bool(settings.get("providers", {}).get(p, {}).get("enabled", False)),
                 )
                 for p in PROVIDERS
@@ -180,13 +187,17 @@ class SyncScheduler:
     # ------------------------------------------------------------------ scheduling
 
     def _should_run_locked(self, provider: str) -> bool:
-        """Caller must hold self.lock."""
+        """Caller must hold self.lock.
+
+        Only CHEAP checks here: a live connectivity probe (rclone lsd, up to
+        300s) must never run under the state lock or every page/healthz would
+        freeze behind it.  A stale token simply makes the run fail and feed
+        the exponential backoff.
+        """
         ps = self.settings.get("providers", {}).get(provider, {})
         if not ps.get("enabled", False):
             return False
-        # Empty remote ("" or missing) means provider root — allowed (M1).
-        remote = ps.get("remote") or f"{provider}:"
-        if not check_connected(provider):
+        if not section_present(provider):
             return False
         if self.state[provider].running:
             return False
@@ -208,7 +219,7 @@ class SyncScheduler:
             remote = ps.get("remote") or f"{provider}:"
             local_sub = ps.get("local_sub", provider.capitalize())
             local_path = str(Path(SYNC_DIR) / local_sub)
-            interval = max(5, int(ps.get("interval_min", 5))) * 60
+            interval = max(DEFAULT_INTERVAL_MIN, int(ps.get("interval_min", DEFAULT_INTERVAL_MIN))) * 60
             mirror = bool(ps.get("mirror", False))
 
         ts = datetime.now()
@@ -216,16 +227,9 @@ class SyncScheduler:
         first_run = bisync_first_run(provider) if direction == "bisync" else False
 
         # Mirror backup-dir: fresh timestamp per run, computed here so the
-        # scheduler (not the UI) owns the runtime value.  upload: cloud-side
-        # backup at the provider ROOT (sibling of the destination — using
-        # <remote>/... would OVERLAP the destination and rclone rejects it).
-        # download: local-side under /data/deleted.  Bisync never uses mirror.
-        backup_dir = None
-        if mirror and direction in ("upload", "download"):
-            if direction == "upload":
-                backup_dir = f"{provider}:.gdrv-deleted/{utc_ts()}"
-            else:
-                backup_dir = str(Path(DATA_DIR) / "deleted" / provider / utc_ts())
+        # scheduler (not the UI) owns the runtime value. Shared helper with the
+        # API preview so both always describe the same command.
+        backup_dir = backup_dir_for(provider, direction) if mirror else None
 
         start = time.time()
         returncode = -1
@@ -302,8 +306,19 @@ class SyncScheduler:
             if self.run_now_queue:
                 provider = self.run_now_queue.popleft()
                 if provider in PROVIDERS:
-                    # Select under lock, run outside lock.
-                    provider_to_run = provider
+                    if not section_present(provider):
+                        # Disconnected since enqueue: drop instead of running
+                        # against a stale/broken remote.
+                        log.warning("scheduler: run-now for %s skipped (not connected)", provider)
+                        provider_to_run = None
+                    elif self.state[provider].running:
+                        # Keep the request: retry on a later tick instead of
+                        # silently dropping a user-initiated run.
+                        self.run_now_queue.appendleft(provider)
+                        provider_to_run = None
+                    else:
+                        # Select under lock, run outside lock.
+                        provider_to_run = provider
                 else:
                     provider_to_run = None
             else:
@@ -350,7 +365,8 @@ class SyncScheduler:
 
     def enqueue_run_now(self, provider: str) -> None:
         with self.lock:
-            if provider in PROVIDERS:
+            # Dedupe: run-now is a single pending request per provider.
+            if provider in PROVIDERS and provider not in self.run_now_queue:
                 self.run_now_queue.append(provider)
 
 

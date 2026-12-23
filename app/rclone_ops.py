@@ -7,6 +7,7 @@ locally (``DATA_DIR=./data``).  The local sync root is ``SYNC_DIR``
 """
 
 import json
+import logging
 import os
 import re
 import subprocess
@@ -18,6 +19,8 @@ from typing import Optional, Tuple, Dict, List, Any
 
 from .providers import PROVIDERS as PROVIDER_META
 
+log = logging.getLogger("gdrv-sync")
+
 # ---------------------------------------------------------------------------
 # Paths (honor DATA_DIR so the app runs both in-container and locally).
 # ---------------------------------------------------------------------------
@@ -27,7 +30,7 @@ RCLONE_STATE_DIR = DATA_DIR / "rclone-state"
 LOGS_DIR = DATA_DIR / "logs"
 SYNC_DIR = Path(os.environ.get("SYNC_DIR", "/sync"))
 
-PROVIDERS = ["gdrive", "dropbox", "onedrive"]
+PROVIDERS = list(PROVIDER_META.keys())
 
 # ---------------------------------------------------------------------------
 # Directory helpers
@@ -40,8 +43,6 @@ def ensure_dirs() -> None:
     local sync directory is visible instead of silently causing later
     subprocess failures.
     """
-    import logging
-    log = logging.getLogger("gdrv-sync")
     errors = []
     # Mirrors may move deleted files into /data/deleted/<provider>/<ts>, so it
     # must exist locally (visible to the user via the host ./data volume).
@@ -51,15 +52,16 @@ def ensure_dirs() -> None:
         except Exception as exc:
             errors.append(str(d))
             log.error("ensure_dirs: cannot create %s: %s", d, exc)
+    # Read settings.json once (not once per provider).
+    try:
+        settings = json.loads((DATA_DIR / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        settings = {}
     for provider in PROVIDERS:
-        # Honor the configured (possibly custom) local_sub when settings.json
-        # exists; fall back to the provider's default subfolder name.
-        sub = provider.capitalize()
-        try:
-            s = json.loads((DATA_DIR / "settings.json").read_text(encoding="utf-8"))
-            sub = (s.get("providers", {}).get(provider, {}) or {}).get("local_sub") or sub
-        except (OSError, ValueError):
-            pass
+        # Honor the configured (possibly custom) local_sub when set; fall back
+        # to the provider's default subfolder from app/providers.py.
+        sub = (settings.get("providers", {}).get(provider, {}) or {}).get("local_sub") \
+            or PROVIDER_META[provider]["local_sub"]
         for d in (SYNC_DIR / sub, RCLONE_STATE_DIR / provider):
             try:
                 d.mkdir(parents=True, exist_ok=True)
@@ -73,6 +75,26 @@ def ensure_dirs() -> None:
 def utc_ts() -> str:
     """UTC timestamp for backup-dir names (YYYYmmdd-HHMMSS)."""
     return datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+
+
+def backup_dir_for(provider: str, direction: str) -> Optional[str]:
+    """Backup-dir for a mirror run (fresh UTC timestamp per run).
+
+    upload:   cloud-side at the provider ROOT. It must be a SIBLING of the
+              destination, never inside it (``<remote>/...`` would overlap and
+              rclone rejects an overlapping backup-dir).
+    download: local-side under ``/data/deleted`` (visible in the ./data volume).
+    bisync:   None (mirror is not a valid bisync mode).
+
+    Single implementation shared by the scheduler (real runs) and the API
+    preview, so the two can never drift.
+    """
+    ts = utc_ts()
+    if direction == "upload":
+        return f"{provider}:.gdrv-deleted/{ts}"
+    if direction == "download":
+        return str(DATA_DIR / "deleted" / provider / ts)
+    return None
 
 
 def bisync_marker_path(provider: str) -> Path:
@@ -122,6 +144,7 @@ def bisync_was_interrupted(provider: str) -> bool:
 # ---------------------------------------------------------------------------
 
 _section_cache: Dict[str, Tuple[float, bool]] = {}
+_section_cache_lock = threading.Lock()
 _SECTION_CACHE_TTL = 10.0
 
 
@@ -132,7 +155,8 @@ def section_present(provider: str) -> bool:
     connect-status polls don't shell out every time.
     """
     now = time.time()
-    cached = _section_cache.get(provider)
+    with _section_cache_lock:
+        cached = _section_cache.get(provider)
     if cached and now - cached[0] < _SECTION_CACHE_TTL:
         return cached[1]
     try:
@@ -140,7 +164,8 @@ def section_present(provider: str) -> bool:
     except OSError:
         text = ""
     present = _has_provider_section(text, provider)
-    _section_cache[provider] = (now, present)
+    with _section_cache_lock:
+        _section_cache[provider] = (now, present)
     return present
 
 
@@ -160,7 +185,7 @@ def _has_provider_section(text: str, provider: str) -> bool:
 
 def invalidate_section_cache(provider: Optional[str] = None) -> None:
     """Drop the section cache (call after writing rclone.conf)."""
-    with _conf_lock:
+    with _section_cache_lock:
         if provider is None:
             _section_cache.clear()
         else:
@@ -375,35 +400,41 @@ def bisync(local_path: str, remote: str, provider: str, log_file: str,
     ``mirror`` is not a valid bisync mode — the caller/API must reject it
     before reaching here. ``conflict_resolve`` defaults to ``none`` (conflict
     = abort, no winner chosen).
+
+    The in-progress marker is cleared ONLY on success: after a failure /
+    timeout / crash it stays behind so the next run re-adds ``--resync``
+    (rclone may have been killed with its state dir half-written).
     """
     if mirror:
         raise ValueError("bisync does not support mirror mode")
+    # Check BEFORE marking: mark_running() creates the very marker that
+    # bisync_was_interrupted() looks for, which would force --resync on EVERY
+    # run (defeating bisync's state tracking and deletion propagation).
+    interrupted = bisync_was_interrupted(provider)
     bisync_mark_running(provider)
-    try:
-        cmd = [
-            "bisync", local_path, remote,
-            "-v",  # per-file operation lines in the log (audit + counts)
-            "--config", str(RCLONE_CONF),
-            "--log-file", log_file,
-            "--timeout", "55m",
-            "--retries", "3",
-            "--conflict-resolve", conflict_resolve,
-        ]
-        if first_run or bisync_was_interrupted(provider):
-            cmd.append("--resync")
-        returncode, _, _ = rclone_cmd(cmd, timeout=3600)
-        if returncode == 0:
-            bisync_mark_run(provider)
-        return returncode
-    finally:
+    cmd = [
+        "bisync", local_path, remote,
+        "-v",  # per-file operation lines in the log (audit + counts)
+        "--config", str(RCLONE_CONF),
+        "--log-file", log_file,
+        "--timeout", "55m",
+        "--retries", "3",
+        "--conflict-resolve", conflict_resolve,
+    ]
+    if first_run or interrupted:
+        cmd.append("--resync")
+    returncode, _, _ = rclone_cmd(cmd, timeout=3600)
+    if returncode == 0:
+        bisync_mark_run(provider)
         bisync_clear_running(provider)
+    return returncode
 
 
 # ---------------------------------------------------------------------------
 # Dry-run preview (read-only: never mutates anything)
 # ---------------------------------------------------------------------------
 
-def count_transfers(log_file: str, direction: str) -> Tuple[int, int]:
+def count_transfers(log_file: str, direction: str) -> Tuple[Optional[int], Optional[int]]:
     """Parse a real (non-dry-run) rclone log for transferred files.
 
     Returns (up, down): upload direction -> all copies are 'up'; download ->
@@ -447,7 +478,6 @@ def preview(direction: str, local_path: str, remote: str, provider: str,
         ]
         if first_run:
             cmd.append("--resync")
-        base_desc = "bisync"
     elif direction == "upload":
         # Mirror mode uses rclone sync (+ --backup-dir) so would-be deletions are
         # moved to the backup-dir instead of hard-deleted. Non-mirror uses copy.
@@ -469,7 +499,6 @@ def preview(direction: str, local_path: str, remote: str, provider: str,
                 "--retries", "3",
                 "--dry-run",
             ]
-        base_desc = "sync" if mirror else "copy"
     elif direction == "download":
         if mirror:
             cmd = [
@@ -489,7 +518,6 @@ def preview(direction: str, local_path: str, remote: str, provider: str,
                 "--retries", "3",
                 "--dry-run",
             ]
-        base_desc = "sync" if mirror else "copy"
     else:
         raise ValueError(f"unknown direction: {direction!r}")
 
@@ -788,15 +816,26 @@ def authorize_start(provider: str, port: int = 53682,
     """Start (or reuse) an authorize session for ``provider``.
 
     If an existing session is finished (terminal), replace it with a fresh
-    one so re-Connect always re-initiates the flow.  Threads optional
-    client_id/client_secret through to the session (both required together;
-    passed as positional args to `rclone authorize`).
+    one so re-Connect always re-initiates the flow.  If it is still running
+    but the caller supplied DIFFERENT client credentials, the old session is
+    cancelled (freeing port 53682) and replaced instead of silently ignoring
+    the new credentials.  Threads client_id/client_secret through to the
+    session (both required together; passed as positional args to
+    `rclone authorize`).
     """
     with _sessions_lock:
         sess = _authorize_sessions.get(provider)
         if sess is not None and sess.is_finished():
             _authorize_sessions.pop(provider, None)
             sess = None
+        wants_new_creds = client_id is not None or client_secret is not None
+        if sess is not None and wants_new_creds:
+            new_pair = ((client_id or "").strip(), (client_secret or "").strip())
+            if (sess.client_id, sess.client_secret) != new_pair:
+                # Credentials changed mid-flow: cancel the old subprocess so the
+                # new one can bind the callback port, then start fresh.
+                _authorize_sessions.pop(provider).cancel()
+                sess = None
         if sess is None:
             sess = AuthorizeSession(provider, port, client_id=client_id, client_secret=client_secret)
             _authorize_sessions[provider] = sess
@@ -876,6 +915,7 @@ def write_rclone_section(provider: str, section_text: str) -> bool:
             os.replace(tmp_path, RCLONE_CONF)
             return True
         except Exception:
+            log.exception("write_rclone_section(%s): failed to persist rclone.conf", provider)
             return False
 
 
@@ -899,6 +939,3 @@ def _remove_section(text: str, provider: str) -> str:
         if not skip:
             out.append(line)
     return "\n".join(out).rstrip() + "\n"
-
-
-# Backwards-compatible name used by older code.
